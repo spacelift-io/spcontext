@@ -337,6 +337,16 @@ func (ctx *Context) DirectError(err error, message string) error {
 	return ctx.error(ctx.getEvaluatedFields(), err, InternalMessage(errors.New(message)), SafeMessage(errors.New(message)))
 }
 
+// DirectErrorWithGroupingHash works like DirectError, but sets a fixed Bugsnag
+// grouping hash on the report. Bugsnag then puts every report with the same hash
+// into one error, no matter which file and line it comes from. Use it for
+// expected, noisy errors whose Bugsnag error must stay the same when the code
+// around them moves.
+func (ctx *Context) DirectErrorWithGroupingHash(err error, message, groupingHash string) error {
+	setGroupingHash := func(event *bugsnag.Event) { event.GroupingHash = groupingHash }
+	return ctx.error(ctx.getEvaluatedFields(), err, InternalMessage(errors.New(message)), SafeMessage(errors.New(message)), setGroupingHash)
+}
+
 // Error reports the error to the logger and Bugsnag, while returning an error
 // with a user-safe message.
 func (ctx *Context) Error(err error, internal InternalMessage, safe SafeMessage) error {
@@ -371,7 +381,10 @@ func (e notifiedError) Unwrap() error {
 	return e.internal
 }
 
-func (ctx *Context) error(fields []interface{}, err error, internal InternalMessage, safe SafeMessage) error {
+// error reports err to the logger and Bugsnag. notifyExtras are passed to the
+// notifier after the default ones, for example a func(*bugsnag.Event) that
+// changes the report.
+func (ctx *Context) error(fields []interface{}, err error, internal InternalMessage, safe SafeMessage, notifyExtras ...interface{}) error {
 	if err == nil {
 		return nil
 	}
@@ -429,7 +442,8 @@ func (ctx *Context) error(fields []interface{}, err error, internal InternalMess
 		fieldsMap["original_error"] = originalErr.Error()
 
 		// Bugsnag grouping is done based on the ErrorClase, and errorWithGrouping.StackFrames() (which points to the deepestGroupingErr)
-		if err := ctx.Notifier.Notify(curErr, bugsnag.MetaData{FieldsTab: fieldsMap}, ctx, bugsnag.ErrorClass{Name: errorClass}); err != nil {
+		extras := append([]interface{}{bugsnag.MetaData{FieldsTab: fieldsMap}, ctx, bugsnag.ErrorClass{Name: errorClass}}, notifyExtras...)
+		if err := ctx.Notifier.Notify(curErr, extras...); err != nil {
 			ctx.Errorf("error notifying the exception tracker: %v", err)
 		}
 	}

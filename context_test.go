@@ -573,3 +573,78 @@ func TestNotifiedErrorPreservesChainAcrossResend(t *testing.T) {
 	var afterResend suppressNotifyError
 	require.ErrorAs(t, resent, &afterResend, "marker must still be reachable after re-send")
 }
+
+// groupingHashFromExtras applies the event callbacks from the notifier extras
+// to an empty event, the same way bugsnag does, and returns the grouping hash.
+func groupingHashFromExtras(extras []interface{}) string {
+	event := &bugsnag.Event{}
+	for _, extra := range extras {
+		if callback, ok := extra.(func(*bugsnag.Event)); ok {
+			callback(event)
+		}
+	}
+	return event.GroupingHash
+}
+
+func TestDirectErrorWithGroupingHash(t *testing.T) {
+	t.Run("sets the grouping hash on the report", func(t *testing.T) {
+		var logBuffer bytes.Buffer
+		notifier := new(testutils.MockNotifier)
+		notifier.On("Notify", mock.Anything, mock.Anything).Return(nil)
+
+		ctx := spcontext.New(log.NewLogfmtLogger(&logBuffer)).With("xtest", true)
+		ctx.Notifier = notifier
+
+		err := ctx.DirectErrorWithGroupingHash(errors.New("bacon"), "message", "fixed-hash")
+
+		require.EqualError(t, err, "message")
+		require.Contains(t, logBuffer.String(), `level=error msg="message: bacon"`)
+
+		notifier.AssertNumberOfCalls(t, "Notify", 1)
+		extras, ok := notifier.Calls[0].Arguments[1].([]interface{})
+		require.True(t, ok)
+		require.Equal(t, "fixed-hash", groupingHashFromExtras(extras))
+
+		// The default report data is still there.
+		require.Equal(t, true, extras[0].(bugsnag.MetaData)[spcontext.FieldsTab]["xtest"])
+		require.IsType(t, bugsnag.ErrorClass{}, extras[2])
+	})
+
+	t.Run("DirectError does not set a grouping hash", func(t *testing.T) {
+		notifier := new(testutils.MockNotifier)
+		notifier.On("Notify", mock.Anything, mock.Anything).Return(nil)
+
+		ctx := spcontext.New(log.NewNopLogger())
+		ctx.Notifier = notifier
+
+		_ = ctx.DirectError(errors.New("bacon"), "message")
+
+		notifier.AssertNumberOfCalls(t, "Notify", 1)
+		extras, ok := notifier.Calls[0].Arguments[1].([]interface{})
+		require.True(t, ok)
+		require.Empty(t, groupingHashFromExtras(extras))
+	})
+
+	t.Run("without notifier only logs", func(t *testing.T) {
+		var logBuffer bytes.Buffer
+		ctx := spcontext.New(log.NewLogfmtLogger(&logBuffer))
+
+		err := ctx.DirectErrorWithGroupingHash(errors.New("bacon"), "message", "fixed-hash")
+
+		require.EqualError(t, err, "message")
+		require.Contains(t, logBuffer.String(), `level=error msg="message: bacon"`)
+	})
+
+	t.Run("does not notify an already notified error again", func(t *testing.T) {
+		notifier := new(testutils.MockNotifier)
+		notifier.On("Notify", mock.Anything, mock.Anything).Return(nil)
+
+		ctx := spcontext.New(log.NewNopLogger())
+		ctx.Notifier = notifier
+
+		err := ctx.InternalError(errors.New("bacon"), "first")
+		_ = ctx.DirectErrorWithGroupingHash(err, "second", "fixed-hash")
+
+		notifier.AssertNumberOfCalls(t, "Notify", 1)
+	})
+}
